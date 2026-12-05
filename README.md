@@ -57,7 +57,7 @@ Zed Bot capabilities include:
 To get started with Zed Bot:
 
 ```powershell
-git clone [https://github.com/whitehackergeo/zed-bot.git](https://github.com/whitehackergeo/zed-bot.git)
+git clone https://github.com/whitehackergeo/Zen-Discord-Bot.git
 cd zed-bot
 pip install -r requirements.txt
 ```
