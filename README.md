@@ -1,4 +1,4 @@
-# 🤖 Zed Bot — by whitehackergeo
+# 🤖 Zed Bot | by whitehackergeo
 
 [![GitHub](https://img.shields.io/badge/GitHub-whitehackergeo%2Fzed--bot-181717?logo=github)](https://github.com/whitehackergeo/zed-bot)
 [![Focus](https://img.shields.io/badge/Focus-Discord%20Automation%20%26%20Moderation-blue)](https://github.com/whitehackergeo/zed-bot)
