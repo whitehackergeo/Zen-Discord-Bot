@@ -5,6 +5,11 @@
 
 🔗 **Repository:** [https://github.com/whitehackergeo/zed-bot](https://github.com/whitehackergeo/zed-bot)
 
+🤖 Discord Bot Invite: https://discord.com/oauth2/authorize?client_id=1578703001730813992
+> If You Like this Bot Function / Open Source / Free | You Can Invite For Your Server For Free Hosting Our 
+
+> ⚠️ Bot In Update Can be Trun off
+
 ---
 
 ## 🎯 What This Project Does
