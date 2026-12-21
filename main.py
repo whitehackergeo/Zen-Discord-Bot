@@ -16,7 +16,9 @@ from dotenv import load_dotenv
 load_dotenv()
 TOKEN = os.getenv("ZED_TOKEN")
 DEFAULT_PREFIX = os.getenv("ZED_PREFIX", "!")
-CONFIG_PATH = "servers-config.json"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(BASE_DIR, "servers-config.json")
+REVIEW_IMAGE_URL = "https://i.ibb.co/VcnhT7dh/Screenshot-2026-12-21-133126.png"
 
 
 async def _reply(ctx: commands.Context, content=None, embed=None, view=None, ephemeral=False):
@@ -80,19 +82,79 @@ def _member_is_staff(bot: commands.Bot, member: discord.Member, guild_id: int) -
 
 
 class ConfigManager:
+    """Persistent per-server JSON settings with atomic writes and safe migrations."""
+    GUILD_DEFAULTS = {
+        "prefix": DEFAULT_PREFIX,
+        "welcome_channel": None, "dm_enabled": True, "autorole": None,
+        "log_channel": None,
+        "log_toggles": {
+            "join": True, "leave": True, "msg_edit": True, "msg_delete": True,
+            "mod_action": True, "member_update": True, "voice": True,
+            "channel": True, "role": True, "role_update": True,
+            "bulk_delete": True, "invite": True,
+        },
+        "ticket_channel_id": None,
+        "ticket_category_id": None,
+        "ticket_panel_channel_id": None,
+        "ticket_log_channel_id": None,
+        "ticket_staff_channel_id": None,
+        "ticket_staff_roles": [],
+        "ticket_meta": {},
+        "ticket_log_toggles": {
+            "open": True, "claim": True, "unclaim": True,
+            "close": True, "delete": True, "transcript": True,
+        },
+        "ticket_remind_enabled": True,
+        "ticket_unclaimed_minutes": 3,
+        "apply_panel_channel_id": None,
+        "apply_review_channel_id": None,
+        "apply_log_channel_id": None,
+        "apply_open_roles": [],
+        "apply_enabled": False,
+        "apply_notes": "Choose a role from the menu to begin.",
+        "apply_records": {},
+        "apply_active_sessions": {},
+    }
+
     def __init__(self):
         self.data = {}
         self._lock = asyncio.Lock()
         self._dirty = False
         self._flush_task: asyncio.Task | None = None
-        self._flush_delay = 0.25
+        self._flush_delay = 0.35
 
     async def load(self):
         if os.path.exists(CONFIG_PATH):
             try:
                 await asyncio.to_thread(self._read_file)
-            except Exception:
-                self.data = {}
+            except (json.JSONDecodeError, OSError, TypeError) as exc:
+                # Do not silently replace a damaged config with an empty one.
+                raise RuntimeError(f"Could not load {CONFIG_PATH}: {exc}") from exc
+        if not isinstance(self.data, dict):
+            raise RuntimeError("servers-config.json must contain a JSON object.")
+        changed = False
+        for gid, config in list(self.data.items()):
+            if not isinstance(config, dict):
+                self.data[gid] = {}
+                config = self.data[gid]
+                changed = True
+            for key, default in self.GUILD_DEFAULTS.items():
+                if key not in config:
+                    config[key] = json.loads(json.dumps(default))
+                    changed = True
+                elif key == "log_toggles" and isinstance(config[key], dict):
+                    for toggle, enabled in default.items():
+                        if toggle not in config[key]:
+                            config[key][toggle] = enabled
+                            changed = True
+                elif key == "ticket_log_toggles" and isinstance(config[key], dict):
+                    for toggle, enabled in default.items():
+                        if toggle not in config[key]:
+                            config[key][toggle] = enabled
+                            changed = True
+        if changed:
+            self._dirty = True
+            await self.save()
 
     def _read_file(self):
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -101,11 +163,15 @@ class ConfigManager:
     async def save(self):
         async with self._lock:
             await asyncio.to_thread(self._write_file)
+            self._dirty = False
 
     def _write_file(self):
+        os.makedirs(os.path.dirname(CONFIG_PATH) or ".", exist_ok=True)
         tmp = CONFIG_PATH + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, indent=2)
+            json.dump(self.data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, CONFIG_PATH)
 
     def schedule_save(self):
@@ -117,23 +183,33 @@ class ConfigManager:
         try:
             await asyncio.sleep(self._flush_delay)
             if self._dirty:
-                self._dirty = False
                 await self.save()
         except asyncio.CancelledError:
-            pass
+            raise
+        except Exception as exc:
+            print(f"[Config] Save failed: {exc}")
 
     async def flush(self):
+        task = self._flush_task
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         if self._dirty:
-            self._dirty = False
             await self.save()
 
     def get(self, guild_id: int | str, key: str, default=None):
         gid = str(guild_id)
-        return self.data.get(gid, {}).get(key, default)
+        config = self.data.get(gid, {})
+        if not isinstance(config, dict):
+            return default
+        return config.get(key, default)
 
     async def set(self, guild_id: int | str, key: str, value, immediate: bool = False):
         gid = str(guild_id)
-        if gid not in self.data:
+        if gid not in self.data or not isinstance(self.data[gid], dict):
             self.data[gid] = {}
         self.data[gid][key] = value
         if immediate:
@@ -764,7 +840,7 @@ class LogsDashboard(discord.ui.View):
         await self.bot.config.set(self.guild.id, "log_channel", select.values[0].id)
         await interaction.response.send_message(f"Log channel set to {select.values[0].mention}.", ephemeral=True)
 
-    @discord.ui.select(row=1, placeholder="Toggle Log Events...", min_values=0, max_values=11, options=[
+    @discord.ui.select(row=1, placeholder="Toggle Log Events...", min_values=0, max_values=12, options=[
         discord.SelectOption(label="Member Join", value="join", emoji="📥"),
         discord.SelectOption(label="Member Leave", value="leave", emoji="📤"),
         discord.SelectOption(label="Message Edit", value="msg_edit", emoji="✏️"),
@@ -774,11 +850,12 @@ class LogsDashboard(discord.ui.View):
         discord.SelectOption(label="Voice State", value="voice", emoji="🔊"),
         discord.SelectOption(label="Channel Create or Delete", value="channel", emoji="📁"),
         discord.SelectOption(label="Role Create or Delete", value="role", emoji="🛡️"),
+        discord.SelectOption(label="Role Settings Updated", value="role_update", emoji="⚙️"),
         discord.SelectOption(label="Bulk Delete", value="bulk_delete", emoji="🧹"),
         discord.SelectOption(label="Invites", value="invite", emoji="✉️"),
     ])
     async def toggle_logs(self, interaction: discord.Interaction, select: discord.ui.Select):
-        keys = ["join", "leave", "msg_edit", "msg_delete", "mod_action", "member_update", "voice", "channel", "role", "bulk_delete", "invite"]
+        keys = ["join", "leave", "msg_edit", "msg_delete", "mod_action", "member_update", "voice", "channel", "role", "role_update", "bulk_delete", "invite"]
         await self.bot.config.set(self.guild.id, "log_toggles", {k: (k in select.values) for k in keys})
         await interaction.response.send_message("Log toggles updated.", ephemeral=True)
 
@@ -853,23 +930,29 @@ class LogsCog(commands.Cog):
         ch = self._check_log(before.guild, "member_update")
         if not ch:
             return
+        if before.name != after.name or before.global_name != after.global_name:
+            embed = discord.Embed(title="User profile updated", description=f"User: {after.mention} ({after.id})", color=0x5865F2)
+            if before.name != after.name:
+                embed.add_field(name="Username", value=f"{before.name} → {after.name}", inline=False)
+            if before.global_name != after.global_name:
+                embed.add_field(name="Display name", value=f"{before.global_name or 'None'} → {after.global_name or 'None'}", inline=False)
+            await self._send(ch, embed)
         if before.nick != after.nick:
             embed = discord.Embed(title="Nickname changed", color=0x5865F2)
-            embed.add_field(name="User", value=after.mention, inline=False)
+            embed.add_field(name="User", value=f"{after.mention} ({after.id})", inline=False)
             embed.add_field(name="Before", value=before.nick or "None", inline=True)
             embed.add_field(name="After", value=after.nick or "None", inline=True)
             await self._send(ch, embed)
         if before.roles != after.roles:
             added = [r.mention for r in after.roles if r not in before.roles]
             removed = [r.mention for r in before.roles if r not in after.roles]
-            if not added and not removed:
-                return
-            embed = discord.Embed(title="Roles updated", description=f"User: {after.mention}", color=0x5865F2)
-            if added:
-                embed.add_field(name="Added", value=", ".join(added), inline=False)
-            if removed:
-                embed.add_field(name="Removed", value=", ".join(removed), inline=False)
-            await self._send(ch, embed)
+            if added or removed:
+                embed = discord.Embed(title="User roles updated", description=f"User: {after.mention} ({after.id})", color=0x5865F2)
+                if added:
+                    embed.add_field(name="Added", value=", ".join(added)[:1024], inline=False)
+                if removed:
+                    embed.add_field(name="Removed", value=", ".join(removed)[:1024], inline=False)
+                await self._send(ch, embed)
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
@@ -907,6 +990,31 @@ class LogsCog(commands.Cog):
         ch = self._check_log(role.guild, "role")
         if ch:
             await self._send(ch, discord.Embed(description=f"Role deleted: {role.name}", color=0xED4245))
+
+    @commands.Cog.listener()
+    async def on_guild_role_update(self, before: discord.Role, after: discord.Role):
+        ch = self._check_log(after.guild, "role_update")
+        if not ch:
+            return
+        changes = []
+        if before.name != after.name:
+            changes.append(f"**Name:** {before.name} → {after.name}")
+        if before.color != after.color:
+            changes.append(f"**Color:** {before.color} → {after.color}")
+        if before.hoist != after.hoist:
+            changes.append(f"**Hoisted:** {before.hoist} → {after.hoist}")
+        if before.mentionable != after.mentionable:
+            changes.append(f"**Mentionable:** {before.mentionable} → {after.mentionable}")
+        if before.permissions != after.permissions:
+            changes.append("**Permissions:** role permissions changed")
+        if changes:
+            embed = discord.Embed(
+                title="Role settings updated",
+                description=f"{after.mention} (`{after.id}`)\\n" + "\\n".join(changes),
+                color=0x5865F2,
+                timestamp=discord.utils.utcnow(),
+            )
+            await self._send(ch, embed)
 
     @commands.Cog.listener()
     async def on_bulk_message_delete(self, messages):
@@ -2469,12 +2577,26 @@ def _review_lock(gid: int, app_id: str) -> asyncio.Lock:
 
 def default_role_presets() -> dict[str, list[dict]]:
     return {
-        "moderator": [
-            {"q": "Why do you want to be a Moderator?", "ph": "Explain your motivation"},
-            {"q": "Do you have moderation experience?", "ph": "Past servers and duties"},
+        "trial mod": [
+            {"q": "Why do you want to become a Trial Moderator?", "ph": "Explain your motivation"},
+            {"q": "Do you have any moderation experience?", "ph": "Past servers and duties"},
             {"q": "How would you handle a rule breaker?", "ph": "Describe your steps"},
             {"q": "How active can you be each week?", "ph": "Hours per day or week"},
             {"q": "Do you accept demotion for power abuse?", "ph": "Yes or No"},
+        ],
+        "moderator": [
+            {"q": "Why do you want to become a Moderator?", "ph": "Tell us why you want this role"},
+            {"q": "Do you have moderation experience?", "ph": "Servers, positions, tools"},
+            {"q": "How would you handle a rule breaker?", "ph": "Explain your process step by step"},
+            {"q": "How active can you be each week?", "ph": "Hours per day or week"},
+            {"q": "Do you understand abuse of power leads to demotion?", "ph": "Yes or No"},
+        ],
+        "admin": [
+            {"q": "Why do you want to become an Administrator?", "ph": "Your reason and goals"},
+            {"q": "What leadership or admin experience do you have?", "ph": "Past servers and responsibilities"},
+            {"q": "How would you handle a staff disagreement?", "ph": "Describe your approach"},
+            {"q": "How active can you be each week?", "ph": "Hours per day or week"},
+            {"q": "Are you prepared to enforce decisions under pressure?", "ph": "Yes or No + short note"},
         ],
         "helper": [
             {"q": "Why do you want to become a Helper?", "ph": "Tell us about yourself"},
@@ -2483,19 +2605,12 @@ def default_role_presets() -> dict[str, list[dict]]:
             {"q": "How active can you be each week?", "ph": "Hours per day or week"},
             {"q": "Can you follow staff instructions?", "ph": "Yes or No"},
         ],
-        "builder": [
-            {"q": "Why do you want to join the Build Team?", "ph": "Your goals"},
-            {"q": "Show examples of your builds", "ph": "Links, screenshots, descriptions"},
-            {"q": "What building styles are you best at?", "ph": "Medieval, modern, fantasy"},
-            {"q": "How many hours per week can you build?", "ph": "Hours per week"},
-            {"q": "Can you build from a theme or prompt?", "ph": "Yes or No"},
-        ],
-        "developer": [
-            {"q": "Why do you want to join Development?", "ph": "Your goals"},
-            {"q": "What languages or platforms do you use?", "ph": "Python, Java, Node"},
-            {"q": "Describe a project you built", "ph": "Short description"},
-            {"q": "How many hours per week can you contribute?", "ph": "Hours per week"},
-            {"q": "Are you comfortable with code review?", "ph": "Yes or No"},
+        "partner": [
+            {"q": "What is your server or project about?", "ph": "Short summary"},
+            {"q": "What is your current member count?", "ph": "Number of members"},
+            {"q": "How will a partnership benefit both communities?", "ph": "Mutual value"},
+            {"q": "Who is your main contact?", "ph": "Your username and role"},
+            {"q": "Do you agree to follow partnership rules?", "ph": "Yes or No"},
         ],
     }
 
@@ -2503,7 +2618,11 @@ def default_role_presets() -> dict[str, list[dict]]:
 def _normalize_question(item: dict) -> dict | None:
     if not isinstance(item, dict):
         return None
-    label = str(item.get("label") or item.get("q") or "").strip()[:45]
+    label = str(item.get("label") or item.get("q") or "").strip()
+    # Users sometimes save their own numbering (for example "2/5.").
+    # The DM embed adds the live question number, so remove saved prefixes.
+    label = re.sub(r"^\s*\d+\s*/\s*\d+\s*[.)-]?\s*", "", label)
+    label = re.sub(r"^\s*\d+\s*[.)-]\s*", "", label)[:45]
     if not label:
         return None
     return {"label": label, "placeholder": str(item.get("placeholder") or item.get("ph") or "")[:100], "required": True}
@@ -2609,21 +2728,84 @@ def build_apply_review_embed(guild: discord.Guild, rec: dict) -> discord.Embed:
 class CancelApplicationView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
-        btn = discord.ui.Button(label="Cancel Application", style=discord.ButtonStyle.danger, custom_id="apply_dm_cancel")
+        btn = discord.ui.Button(
+            label="Cancel Application",
+            style=discord.ButtonStyle.danger,
+            custom_id="apply_dm_cancel",
+        )
         btn.callback = self.on_cancel
         self.add_item(btn)
 
     async def on_cancel(self, interaction: discord.Interaction):
-        _apply_dm_sessions.pop(interaction.user.id, None)
-        await interaction.response.send_message("Application cancelled.", ephemeral=True)
+        """Acknowledge immediately, then clear the session and persist it."""
+        user_id = str(interaction.user.id)
+        had_session = _apply_dm_sessions.pop(interaction.user.id, None) is not None
+
+        # Acknowledge first: Discord invalidates an interaction after ~3 seconds.
+        try:
+            await interaction.response.send_message(
+                "Application cancelled. Your answers were discarded."
+                if had_session
+                else "No active application to cancel.",
+                ephemeral=True,
+            )
+        except discord.InteractionResponded:
+            pass
+        except discord.HTTPException as exc:
+            print(f"[Apply] Could not acknowledge Cancel Application: {exc}")
+
+        # Drop the button from the message that was clicked so it stops looking live.
+        if interaction.message is not None:
+            try:
+                await interaction.message.edit(view=None)
+            except discord.HTTPException:
+                pass
+
+        config = getattr(interaction.client, "config", None)
+        if config is None:
+            print("[Apply] Cancel clicked, but bot.config is unavailable.")
+            return
+
+        # Remove the user's active session from every guild record. This also
+        # handles a stale in-memory session after a restart or partial failure.
+        changed = False
+        for guild_id, guild_data in list(config.data.items()):
+            if not isinstance(guild_data, dict):
+                continue
+            active = guild_data.get("apply_active_sessions")
+            if isinstance(active, dict) and user_id in active:
+                active.pop(user_id, None)
+                changed = True
+
+        if changed:
+            try:
+                await config.save()
+                print(f"[Apply] Cleared saved application session for user {user_id}.")
+            except Exception as exc:
+                print(f"[Apply] Failed to save cancelled session for user {user_id}: {exc}")
 
 
-CANCEL_VIEW = CancelApplicationView()
+_cancel_view: CancelApplicationView | None = None
+
+
+def get_cancel_view() -> CancelApplicationView:
+    """Return the shared cancel view, building it inside a running event loop.
+
+    discord.py 2.7 leaves View.__stopped as None when the view is created with
+    no running loop, and ViewStore.dispatch_view drops every interaction for
+    such a view without acknowledging it. Constructing it lazily keeps the
+    persistent view dispatchable for the life of the process.
+    """
+    global _cancel_view
+    if _cancel_view is None:
+        _cancel_view = CancelApplicationView()
+    return _cancel_view
 
 
 class ApplyDMSelect(discord.ui.Select):
     def __init__(self, bot: commands.Bot, guild: discord.Guild, open_roles: list[discord.Role]):
         self.bot = bot
+        self.guild = guild
         options = [
             discord.SelectOption(
                 label=r.name[:100],
@@ -2633,12 +2815,12 @@ class ApplyDMSelect(discord.ui.Select):
             )
             for r in open_roles[:25]
         ]
-        super().__init__(placeholder="Select a role to apply for...", min_values=1, max_values=1, options=options, custom_id=f"apply_dm_select:{guild.id}")
+        super().__init__(placeholder="👇 Choose the role you want to apply for", min_values=1, max_values=1, options=options, custom_id=f"apply_dm_select:{guild.id}")
 
     async def callback(self, interaction: discord.Interaction):
-        guild = interaction.guild
+        guild = self.guild
         if not guild:
-            return
+            return await interaction.response.send_message("This application panel is no longer available.", ephemeral=True)
         role_id = int(self.values[0])
         if role_id not in get_open_apply_roles(self.bot, guild.id):
             return await interaction.response.send_message("That role is no longer open.", ephemeral=True)
@@ -2656,7 +2838,9 @@ class ApplyDMSelect(discord.ui.Select):
         if _count_user_pending(self.bot, guild.id, interaction.user.id) >= APPLY_MAX_PENDING:
             return await interaction.response.send_message("You already have too many pending applications.", ephemeral=True)
         questions = get_apply_questions(self.bot, guild.id, role.id)
-        _apply_dm_sessions[interaction.user.id] = {
+        # Defer now so Discord does not expire the component interaction while JSON is saved or DMs are sent.
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        session = {
             "guild_id": guild.id,
             "role_id": role.id,
             "role_name": role.name,
@@ -2665,15 +2849,51 @@ class ApplyDMSelect(discord.ui.Select):
             "step": 0,
             "started_at": _now_iso(),
         }
+        _apply_dm_sessions[interaction.user.id] = session
+        active = dict(self.bot.config.get(guild.id, "apply_active_sessions") or {})
+        active[str(interaction.user.id)] = session
+        await self.bot.config.set(guild.id, "apply_active_sessions", active, immediate=True)
         try:
             dm = await interaction.user.create_dm()
-            await dm.send(embed=discord.Embed(title="Application Started", description="Please answer the questions below, either by clicking the dropdown menus or sending a message to the bot.", color=0x2ECC71))
+            intro = discord.Embed(
+                title="Application Started",
+                description=("Answer each question by sending a normal message in this DM. "
+                             "Your answer will be saved before the next question appears. "
+                             "Use **Cancel Application** at any time to stop."),
+                color=0x2ECC71,
+            )
+            await dm.send(embed=intro)
             q = questions[0]
-            await dm.send(embed=build_dm_question_embed(role.name, 1, len(questions), q), view=CANCEL_VIEW)
-            await interaction.response.send_message("Check your DMs to continue the application.", ephemeral=True)
+            await dm.send(embed=build_dm_question_embed(role.name, 1, len(questions), q), view=get_cancel_view())
+            await interaction.followup.send("Check your DMs to continue the application.", ephemeral=True)
         except discord.Forbidden:
             _apply_dm_sessions.pop(interaction.user.id, None)
-            await interaction.response.send_message("Please enable DMs from server members so I can send the questions.", ephemeral=True)
+            active.pop(str(interaction.user.id), None)
+            await self.bot.config.set(guild.id, "apply_active_sessions", active, immediate=True)
+            await interaction.followup.send("Please enable DMs from server members so I can send the questions.", ephemeral=True)
+        except discord.HTTPException:
+            _apply_dm_sessions.pop(interaction.user.id, None)
+            active.pop(str(interaction.user.id), None)
+            await self.bot.config.set(guild.id, "apply_active_sessions", active, immediate=True)
+            await interaction.followup.send("I couldn't send the application DM. Please try again in a moment.", ephemeral=True)
+
+
+def build_apply_panel_embed(bot: commands.Bot, guild: discord.Guild, open_roles: list[discord.Role]) -> discord.Embed:
+    notes = str(bot.config.get(guild.id, "apply_notes", "Choose a role from the menu to begin."))
+    embed = discord.Embed(
+        title="📋 Application Roles",
+        description=(f"{notes}\n\n**How to apply**\n"
+                    "1. Open the dropdown below.\n"
+                    "2. Select the role you want to apply for.\n"
+                    "3. Check your DMs from **Zed**.\n"
+                    "4. Answer each question by sending a message in the DM.\n"
+                    "5. Wait for staff to review your application.\n\n"
+                    "You can cancel at any time using the **Cancel Application** button in your DMs."),
+        color=0x5865F2,
+    )
+    embed.add_field(name="Available roles", value="\n".join(r.mention for r in open_roles[:25]) or "No roles available.", inline=False)
+    embed.set_footer(text="Select one role in the dropdown below to start.")
+    return embed
 
 
 class ApplyDMPanelView(discord.ui.View):
@@ -2696,31 +2916,44 @@ class ApplyReviewView(discord.ui.View):
         self.add_item(deny)
 
     async def _review(self, interaction: discord.Interaction, accepted: bool):
+        # Acknowledge the component immediately. Discord invalidates interactions
+        # after ~3 seconds; JSON writes and role/channel API calls can take longer.
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True, thinking=True)
+
         guild = interaction.guild
         if not guild:
-            return
+            return await interaction.followup.send("This review button must be used in the server.", ephemeral=True)
         if not _member_is_staff(self.bot, interaction.user, guild.id):
-            return await interaction.response.send_message("Staff permission required.", ephemeral=True)
+            return await interaction.followup.send("Staff permission required.", ephemeral=True)
+
         lock = _review_lock(guild.id, self.app_id)
         async with lock:
             recs = get_apply_records(self.bot, guild.id)
             rec = recs.get(self.app_id)
             if not rec or rec.get("status") != "pending":
-                return await interaction.response.send_message("Already reviewed or missing.", ephemeral=True)
+                return await interaction.followup.send("This application was already reviewed or could not be found.", ephemeral=True)
             rec["status"] = "accepted" if accepted else "denied"
             rec["reviewed_by"] = interaction.user.id
             rec["reviewed_at"] = _now_iso()
             recs[self.app_id] = rec
-            await self.bot.config.set(guild.id, "apply_records", recs, immediate=True)
+            try:
+                await self.bot.config.set(guild.id, "apply_records", recs, immediate=True)
+            except Exception as exc:
+                # Do not continue with role assignment or notify the applicant if
+                # the decision could not be persisted.
+                return await interaction.followup.send(f"Could not save this decision: `{type(exc).__name__}`. Please try again.", ephemeral=True)
+
         member = guild.get_member(int(rec["user_id"]))
         role = guild.get_role(int(rec["role_id"]))
         assign_ok = False
-        if accepted and member and role and role < guild.me.top_role and not role.managed:
+        if accepted and member and role and guild.me and role < guild.me.top_role and not role.managed:
             try:
                 await member.add_roles(role, reason=f"Application accepted ({self.app_id})")
                 assign_ok = True
-            except Exception:
+            except discord.HTTPException:
                 pass
+
         review_ch = guild.get_channel(int(rec["review_channel_id"])) if rec.get("review_channel_id") else None
         if review_ch and rec.get("review_message_id"):
             try:
@@ -2728,8 +2961,9 @@ class ApplyReviewView(discord.ui.View):
                 new_embed = build_apply_review_embed(guild, rec)
                 new_embed.add_field(name="Decision", value=f"{'Accepted' if accepted else 'Denied'} by {interaction.user.mention}", inline=False)
                 await msg.edit(embed=new_embed, view=None)
-            except Exception:
+            except discord.HTTPException:
                 pass
+
         if member:
             try:
                 if accepted:
@@ -2738,8 +2972,9 @@ class ApplyReviewView(discord.ui.View):
                 else:
                     dm = f"Your application **{self.app_id}** for **{rec['role_name']}** in **{guild.name}** was **denied**."
                 await member.send(dm)
-            except Exception:
+            except discord.HTTPException:
                 pass
+
         log_id = self.bot.config.get(guild.id, "apply_log_channel_id")
         log_ch = guild.get_channel(int(log_id)) if log_id else None
         if log_ch:
@@ -2751,12 +2986,13 @@ class ApplyReviewView(discord.ui.View):
             )
             try:
                 await log_ch.send(embed=embed)
-            except Exception:
+            except discord.HTTPException:
                 pass
+
         suffix = ""
         if accepted and not assign_ok:
-            suffix = " Note: bot could not assign the role due to hierarchy."
-        await interaction.response.send_message(f"{'Accepted' if accepted else 'Denied'} {self.app_id}.{suffix}", ephemeral=True)
+            suffix = " Note: the bot could not assign the role; check role hierarchy and permissions."
+        await interaction.followup.send(f"{'Accepted' if accepted else 'Denied'} {self.app_id}.{suffix}", ephemeral=True)
 
     async def on_accept(self, interaction):
         await self._review(interaction, True)
@@ -2878,44 +3114,60 @@ class ApplySetupView(discord.ui.View):
         await self.bot.config.set(self.guild.id, "apply_log_channel_id", select.values[0].id)
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.select(cls=discord.ui.RoleSelect, placeholder="Select Roles Open for Applications", min_values=0, max_values=25, row=2)
+    @discord.ui.select(cls=discord.ui.ChannelSelect, placeholder="Select Apply Panel", channel_types=[discord.ChannelType.text], row=2)
+    async def panel_channel_select(self, interaction, select):
+        await self.bot.config.set(self.guild.id, "apply_panel_channel_id", select.values[0].id)
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.select(cls=discord.ui.RoleSelect, placeholder="Select Roles Open for Applications", min_values=0, max_values=25, row=3)
     async def roles_select(self, interaction, select):
         role_ids = [r.id for r in select.values][:APPLY_MAX_ROLES_OPEN]
         await self.bot.config.set(self.guild.id, "apply_open_roles", role_ids)
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="Toggle Enabled", style=discord.ButtonStyle.secondary, emoji="🔔", row=3)
+    @discord.ui.button(label="Toggle Enabled", style=discord.ButtonStyle.secondary, emoji="🔔", row=4)
     async def toggle_enabled(self, interaction, button):
         cur = bool(self.bot.config.get(self.guild.id, "apply_enabled", False))
         await self.bot.config.set(self.guild.id, "apply_enabled", not cur)
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="Role Questions", style=discord.ButtonStyle.primary, emoji="📝", row=3)
+    @discord.ui.button(label="Role Questions", style=discord.ButtonStyle.primary, emoji="📝", row=4)
     async def edit_questions(self, interaction, button):
         view = ApplyRoleQuestionManagerView(self.bot, self.guild)
         await interaction.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
 
-    @discord.ui.button(label="Edit Notes", style=discord.ButtonStyle.primary, emoji="✏️", row=3)
+    @discord.ui.button(label="Edit Notes", style=discord.ButtonStyle.primary, emoji="✏️", row=4)
     async def edit_notes(self, interaction, button):
         await interaction.response.send_modal(ApplyNotesModal(self.bot, self.guild))
 
-    @discord.ui.button(label="Send Panel", style=discord.ButtonStyle.success, emoji="📤", row=3)
+    @discord.ui.button(label="Send Panel", style=discord.ButtonStyle.success, emoji="📤", row=4)
     async def send_panel(self, interaction, button):
         open_roles = [self.guild.get_role(rid) for rid in get_open_apply_roles(self.bot, self.guild.id)]
         open_roles = [r for r in open_roles if r and r < self.guild.me.top_role]
         if not open_roles:
-            return await interaction.response.send_message("No assignable roles are open.", ephemeral=True)
-        embed = discord.Embed(title="📋 Role Applications", description=self.bot.config.get(self.guild.id, "apply_notes", "Select a role below. I will message you in DMs with the application questions."), color=0x5865F2)
-        embed.add_field(name="Open Roles", value="\n".join(r.mention for r in open_roles[:25]), inline=False)
+            return await interaction.response.send_message("No assignable roles are open. Select application roles first.", ephemeral=True)
+        panel_channel_id = self.bot.config.get(self.guild.id, "apply_panel_channel_id")
+        target = self.guild.get_channel(int(panel_channel_id)) if panel_channel_id else None
+        if not isinstance(target, discord.TextChannel):
+            return await interaction.response.send_message("First choose a text channel using the **Select Apply Panel** dropdown.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        embed = build_apply_panel_embed(self.bot, self.guild, open_roles)
         view = ApplyDMPanelView(self.bot, self.guild, open_roles)
-        await interaction.response.send_message("Sending panel...", ephemeral=True)
-        await interaction.channel.send(embed=embed, view=view)
+        try:
+            await target.send(embed=embed, view=view)
+        except discord.Forbidden:
+            return await interaction.followup.send(f"I cannot send messages in {target.mention}. Check my View Channel, Send Messages, and Embed Links permissions.", ephemeral=True)
+        except discord.HTTPException as exc:
+            return await interaction.followup.send(f"Discord could not send the application panel: {exc}", ephemeral=True)
+        await interaction.followup.send(f"Application Roles panel sent to {target.mention}.", ephemeral=True)
 
     def build_embed(self) -> discord.Embed:
         review_id = self.bot.config.get(self.guild.id, "apply_review_channel_id")
         review_ch = self.guild.get_channel(int(review_id)) if review_id else None
         log_id = self.bot.config.get(self.guild.id, "apply_log_channel_id")
         log_ch = self.guild.get_channel(int(log_id)) if log_id else None
+        panel_id = self.bot.config.get(self.guild.id, "apply_panel_channel_id")
+        panel_ch = self.guild.get_channel(int(panel_id)) if panel_id else None
         enabled = bool(self.bot.config.get(self.guild.id, "apply_enabled", False))
         roles = [self.guild.get_role(r) for r in get_open_apply_roles(self.bot, self.guild.id)]
         roles = [r for r in roles if r]
@@ -2923,6 +3175,7 @@ class ApplySetupView(discord.ui.View):
         embed.add_field(name="Enabled", value="Yes" if enabled else "No", inline=True)
         embed.add_field(name="Review Channel", value=review_ch.mention if review_ch else "Not set", inline=True)
         embed.add_field(name="Log Channel", value=log_ch.mention if log_ch else "Not set", inline=True)
+        embed.add_field(name="Apply Panel Channel", value=panel_ch.mention if panel_ch else "Not set", inline=True)
         if roles:
             lines = [f"{r.mention} — {len(get_apply_questions(self.bot, self.guild.id, r.id))} Q [{'custom' if has_custom_role_questions(self.bot, self.guild.id, r.id) else 'preset/default'}]" for r in roles[:25]]
             embed.add_field(name=f"Open Roles ({len(roles)})", value="\n".join(lines)[:1024], inline=False)
@@ -2935,6 +3188,20 @@ class ApplyDMCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self._cleanup_task: asyncio.Task | None = None
+        self._registered_panel_guilds: set[int] = set()
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        # Guilds are cached by on_ready; register each guild's persistent application
+        # dropdown here (not in TicketCog). This avoids the missing-attribute crash.
+        for guild in self.bot.guilds:
+            if guild.id in self._registered_panel_guilds:
+                continue
+            open_roles = [guild.get_role(rid) for rid in get_open_apply_roles(self.bot, guild.id)]
+            open_roles = [role for role in open_roles if role]
+            if open_roles:
+                self.bot.add_view(ApplyDMPanelView(self.bot, guild, open_roles))
+                self._registered_panel_guilds.add(guild.id)
 
     async def cog_load(self):
         self._cleanup_task = asyncio.create_task(self._cleanup_loop())
@@ -2944,7 +3211,7 @@ class ApplyDMCog(commands.Cog):
             self._cleanup_task.cancel()
 
     def register_persistent_views(self):
-        self.bot.add_view(CANCEL_VIEW)
+        self.bot.add_view(get_cancel_view())
         for gid_str, gdata in self.bot.config.data.items():
             if not isinstance(gdata, dict):
                 continue
@@ -2956,13 +3223,27 @@ class ApplyDMCog(commands.Cog):
             if guild:
                 open_roles = [guild.get_role(rid) for rid in get_open_apply_roles(self, gid)]
                 open_roles = [r for r in open_roles if r]
-                if open_roles:
+                if open_roles and gid not in self._registered_panel_guilds:
                     self.bot.add_view(ApplyDMPanelView(self, guild, open_roles))
+                    self._registered_panel_guilds.add(gid)
+            saved_sessions = gdata.get("apply_active_sessions")
+            if isinstance(saved_sessions, dict):
+                for uid, session in saved_sessions.items():
+                    if not isinstance(session, dict):
+                        continue
+                    try:
+                        user_id = int(uid)
+                        step = int(session.get("step", 0))
+                        questions = session.get("questions", [])
+                        if questions and 0 <= step < len(questions):
+                            _apply_dm_sessions[user_id] = session
+                    except (TypeError, ValueError):
+                        continue
             recs = gdata.get("apply_records")
             if isinstance(recs, dict):
                 for aid, rec in recs.items():
                     if rec.get("status") == "pending":
-                        self.bot.add_view(ApplyReviewView(self, aid, gid))
+                        self.bot.add_view(ApplyReviewView(self.bot, aid, gid))
 
     async def _cleanup_loop(self):
         await self.bot.wait_until_ready()
@@ -3008,11 +3289,17 @@ class ApplyDMCog(commands.Cog):
         question = session["questions"][session["step"]]
         session["answers"].append({"q": question["label"], "a": _clean_text(message.content)})
         session["step"] += 1
+        gid = int(session["guild_id"])
+        active = dict(self.bot.config.get(gid, "apply_active_sessions") or {})
         if session["step"] >= len(session["questions"]):
+            active.pop(str(message.author.id), None)
+            await self.bot.config.set(gid, "apply_active_sessions", active, immediate=True)
             await self._finish_application(message.author, session)
             return
+        active[str(message.author.id)] = session
+        await self.bot.config.set(gid, "apply_active_sessions", active, immediate=True)
         q = session["questions"][session["step"]]
-        await message.channel.send(embed=build_dm_question_embed(session["role_name"], session["step"] + 1, len(session["questions"]), q), view=CANCEL_VIEW)
+        await message.channel.send(embed=build_dm_question_embed(session["role_name"], session["step"] + 1, len(session["questions"]), q), view=get_cancel_view())
 
     async def _finish_application(self, user: discord.User, session: dict):
         _apply_dm_sessions.pop(user.id, None)
@@ -3070,8 +3357,7 @@ class ApplyDMCog(commands.Cog):
         open_roles = [r for r in open_roles if r and r < ctx.guild.me.top_role]
         if not open_roles:
             return await _reply(ctx, "No roles are open for applications.", ephemeral=True)
-        embed = discord.Embed(title="📋 Role Applications", description=self.bot.config.get(ctx.guild.id, "apply_notes", "Select a role below. I will message you in DMs with the application questions."), color=0x5865F2)
-        embed.add_field(name="Open Roles", value="\n".join(r.mention for r in open_roles[:25]), inline=False)
+        embed = build_apply_panel_embed(self.bot, ctx.guild, open_roles)
         view = ApplyDMPanelView(self.bot, ctx.guild, open_roles)
         if ctx.interaction is not None:
             await ctx.interaction.response.send_message(embed=embed, view=view, ephemeral=True)
@@ -3090,8 +3376,7 @@ class ApplyDMCog(commands.Cog):
         open_roles = [r for r in open_roles if r and r < ctx.guild.me.top_role]
         if not open_roles:
             return await _reply(ctx, "No roles open for applications.", ephemeral=True)
-        embed = discord.Embed(title="📋 Role Applications", description=self.bot.config.get(ctx.guild.id, "apply_notes", "Select a role below. I will message you in DMs with the application questions."), color=0x5865F2)
-        embed.add_field(name="Open Roles", value="\n".join(r.mention for r in open_roles[:25]), inline=False)
+        embed = build_apply_panel_embed(self.bot, ctx.guild, open_roles)
         view = ApplyDMPanelView(self.bot, ctx.guild, open_roles)
         await target.send(embed=embed, view=view)
         await _reply(ctx, f"Application panel sent to {target.mention}.", ephemeral=True)
@@ -3104,7 +3389,7 @@ class ApplyDMCog(commands.Cog):
         view = ApplySetupView(self.bot, ctx.guild)
         await ctx.send(embed=view.build_embed(), view=view)
 
-    @commands.hybrid_command(name="apply-preset", aliases=["apply_preset"], description="Apply role question presets for Moderator, Helper, Builder, Developer")
+    @commands.hybrid_command(name="apply-preset", aliases=["apply_preset"], description="Apply question presets for Trial Mod, Moderator, Admin, Helper, Partner")
     @commands.guild_only()
     @commands.has_permissions(manage_guild=True)
     @app_commands.default_permissions(manage_guild=True)
@@ -3124,7 +3409,7 @@ class ApplyDMCog(commands.Cog):
         await self.bot.config.set(ctx.guild.id, "apply_role_questions", per_role)
         await self.bot.config.set(ctx.guild.id, "apply_open_roles", open_roles)
         if not matched:
-            return await _reply(ctx, "No roles containing Moderator, Helper, Builder, or Developer found.", ephemeral=True)
+            return await _reply(ctx, "No roles containing Trial Mod, Moderator, Admin, Helper, or Partner found.", ephemeral=True)
         await _reply(ctx, f"Preset applied to: {', '.join(matched)}", ephemeral=True)
 
     @commands.hybrid_command(name="apply-roles", aliases=["apply_roles"], description="View open application roles")
@@ -3168,6 +3453,670 @@ class ApplyDMCog(commands.Cog):
         lines = [f"**{aid}** — <@{rec.get('user_id')}> — {rec.get('role_name', 'Unknown')}" for aid, rec in pending[:20]]
         await ctx.send(embed=discord.Embed(title=f"Pending Applications ({len(pending)})", description="\n".join(lines), color=0x5865F2), ephemeral=True)
 
+
+_REVIEW_FORMAT_RE = re.compile(
+    r"(?is)^\s*(?:\*{1,2})?name(?:\*{1,2})?\s*:\s*(.+?)\s*(?:\r?\n|$)"
+    r"(?:\s*(?:\*{1,2})?rate(?:\*{1,2})?\s*:\s*(\d{1,2}\s*/\s*10|\d{1,2})[^\r\n]*)?"
+    r"(?:\s*(?:\*{1,2})?reason(?:\*{1,2})?\s*:\s*(.+))?",
+)
+
+_STRICT_REVIEW_RE = re.compile(
+    r"(?im)^[ \t]*(?:\*{1,2})?name(?:\*{1,2})?\s*:\s*(.+?)[ \t]*\r?\n"
+    r"[ \t]*(?:\*{1,2})?rate(?:\*{1,2})?\s*:\s*(\d{1,2}\s*/\s*10|\d{1,2})[^\r\n]*\r?\n"
+    r"[ \t]*(?:\*{1,2})?reason(?:\*{1,2})?\s*:\s*(.+)",
+    re.DOTALL,
+)
+
+
+def get_review_channels(bot: commands.Bot, guild_id: int) -> dict:
+    data = bot.config.get(guild_id, "review_channels")
+    return dict(data) if isinstance(data, dict) else {}
+
+
+async def save_review_channels(bot: commands.Bot, guild_id: int, data: dict):
+    await bot.config.set(guild_id, "review_channels", data)
+
+
+def _review_slug(name: str) -> str:
+    return _slugify_ticket_id(name) or "review"
+
+
+def _default_review_instructions(slug: str, label: str) -> str:
+    topic_slug = _review_slug(slug or label)
+    return (
+        f"Other message that is not related to {topic_slug}-reviews will be removed/deleted.\n"
+        "-medinaaaaa"
+    )
+
+
+def build_review_guide_content_and_embed(label: str, slug: str | None = None) -> tuple[str, discord.Embed]:
+    topic_slug = _review_slug(slug or label)
+    content = (
+        "__FORMAT__:\n\n"
+        f"{label} Review\n"
+        "**Name:**\n"
+        "**Rate:** /10\n"
+        "**Reason:**"
+    )
+    embed = discord.Embed(
+        description=(
+            "**Drop your review so it can help staff to discuss and help to improve.**\n\n"
+            f"Other message that is not related to {topic_slug}-reviews will be removed/deleted.\n"
+            "-medinaaaaa"
+        ),
+        color=0x2B2D31,
+    )
+    embed.set_image(url=REVIEW_IMAGE_URL)
+    return content, embed
+
+
+def parse_review_message(content: str) -> tuple[str, str, str] | None:
+    """Parse review fields in plain, bold, multiline, or single-line format."""
+    if not content or not content.strip():
+        return None
+
+    # Accept labels such as:
+    # Example formats are accepted whether labels are bold or plain,
+    # and whether fields are on separate lines or one line.
+    # **Name**: @user **Rate**: 6/10 **Reason**: text
+    label_pattern = re.compile(
+        r"(?i)(?<![A-Za-z0-9_])\*{0,2}\s*(name|rate|reason)\s*\*{0,2}\s*:\s*"
+    )
+    matches = list(label_pattern.finditer(content))
+    if len(matches) < 3:
+        return None
+
+    fields: dict[str, str] = {}
+    for index, match in enumerate(matches):
+        field = match.group(1).lower()
+        value_start = match.end()
+        value_end = matches[index + 1].start() if index + 1 < len(matches) else len(content)
+        value = content[value_start:value_end].strip()
+        # Remove markdown markers surrounding a value without damaging mentions.
+        value = re.sub(r"^\*+|\*+$", "", value).strip()
+        if field not in fields or field == "reason":
+            if field == "reason" and fields.get("reason"):
+                fields["reason"] += "\n" + value
+            else:
+                fields[field] = value
+
+    name_val = fields.get("name", "").strip()
+    rate_raw = fields.get("rate", "").strip()
+    reason_val = fields.get("reason", "").strip()
+
+    # Trim line breaks/spacing left around fields when labels share a message.
+    name_val = name_val.strip(" *\t\r\n")
+    rate_raw = rate_raw.strip(" *\t\r\n")
+    reason_val = reason_val.strip(" *\t\r\n")
+
+    rate_match = re.fullmatch(r"(10|[1-9])\s*(?:/\s*10)?", rate_raw)
+    if not name_val or not reason_val or not rate_match:
+        return None
+
+    return name_val, f"{rate_match.group(1)}/10", reason_val
+
+
+class ReviewMessageRateSelect(discord.ui.Select):
+    def __init__(self, bot: commands.Bot, slug: str, label: str):
+        self.bot = bot
+        self.slug = slug
+        self.label = label
+        options = [
+            discord.SelectOption(
+                label=f"{n}/10",
+                value=str(n),
+                description="Perfect" if n >= 9 else "Good" if n >= 7 else "Average" if n >= 5 else "Low",
+            )
+            for n in range(10, 0, -1)
+        ]
+        super().__init__(
+            placeholder="7/10",
+            min_values=1,
+            max_values=1,
+            options=options,
+            custom_id=f"review_msg_rate:{slug}"[:100],
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        if not guild or not interaction.message:
+            return
+        rate = int(self.values[0])
+        lines = (interaction.message.content or "").splitlines()
+        updated_lines = []
+        replaced = False
+        for line in lines:
+            if re.match(r"^[ \t]*(?:\*{1,2})?rate(?:\*{1,2})?\s*:", line, flags=re.IGNORECASE):
+                updated_lines.append(f"Rate: {rate}/10")
+                replaced = True
+            else:
+                updated_lines.append(line)
+        if not replaced:
+            updated_lines.append(f"Rate: {rate}/10")
+
+        updated_content = "\n".join(updated_lines).strip()[:2000]
+        try:
+            await interaction.message.edit(content=updated_content)
+        except Exception:
+            return await interaction.response.send_message("Could not update rating on that message.", ephemeral=True)
+
+        log_id = self.bot.config.get(guild.id, "review_log_channel_id")
+        log_ch = guild.get_channel(int(log_id)) if log_id else None
+        if log_ch:
+            log_embed = discord.Embed(
+                title="Review Rated",
+                description=(
+                    f"Type: **{self.label}**\n"
+                    f"Updated By: {interaction.user.mention} (`{interaction.user.id}`)\n"
+                    f"Rate: **{rate}/10**\n"
+                    f"Message: [Jump to Review]({interaction.message.jump_url})"
+                ),
+                color=0x5865F2,
+                timestamp=discord.utils.utcnow(),
+            )
+            try:
+                await log_ch.send(embed=log_embed)
+            except Exception:
+                pass
+
+        await interaction.response.send_message(f"Set rating to **{rate}/10**.", ephemeral=True)
+
+
+class ReviewMessageRateView(discord.ui.View):
+    def __init__(self, bot: commands.Bot, slug: str, label: str):
+        super().__init__(timeout=None)
+        self.add_item(ReviewMessageRateSelect(bot, slug, label))
+
+
+class ReviewBatchFollowUpView(discord.ui.View):
+    def __init__(self, bot, guild: discord.Guild):
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.guild = guild
+
+    @discord.ui.button(label="Create Another", style=discord.ButtonStyle.success)
+    async def create_another(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(ReviewCreateModal(self.bot, self.guild))
+
+
+class ReviewCreateModal(discord.ui.Modal, title="Create or Rename Review Type"):
+    def __init__(self, bot, guild, target_slug: str | None = None):
+        self.bot = bot
+        self.guild = guild
+        self.target_slug = target_slug
+        super().__init__()
+        existing = get_review_channels(bot, guild.id).get(target_slug, {}) if target_slug else {}
+        default_instr = existing.get("instructions") or _default_review_instructions(
+            target_slug or existing.get("label", "review"),
+            existing.get("label", "Review"),
+        )
+        self.name_input = discord.ui.TextInput(
+            label="Review Name(s) (Comma or Newline)",
+            placeholder="e.g. Staff, Community, Builder, Support",
+            style=discord.TextStyle.paragraph if not target_slug else discord.TextStyle.short,
+            default=existing.get("label", ""),
+            max_length=400 if not target_slug else 40,
+        )
+        self.instructions_input = discord.ui.TextInput(
+            label="Instructions Sent After Messages",
+            placeholder="Sent after every message in the review channel",
+            style=discord.TextStyle.paragraph,
+            default=default_instr,
+            max_length=400,
+        )
+        self.add_item(self.name_input)
+        self.add_item(self.instructions_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        raw_text = (self.name_input.value or "").strip()
+        if not raw_text:
+            return await interaction.response.send_message("Name is required.", ephemeral=True)
+
+        channels = get_review_channels(self.bot, self.guild.id)
+        custom_instr = (self.instructions_input.value or "").strip()
+
+        if self.target_slug and self.target_slug in channels:
+            label = raw_text[:40]
+            new_slug = _review_slug(label)
+            old_entry = channels.pop(self.target_slug)
+            instructions = custom_instr or _default_review_instructions(new_slug, label)
+            channels[new_slug] = {
+                "label": label,
+                "channel_id": old_entry.get("channel_id"),
+                "instructions": instructions,
+            }
+            await save_review_channels(self.bot, self.guild.id, channels)
+            self.bot.add_view(ReviewMessageRateView(self.bot, new_slug, label))
+            if interaction.message and interaction.message.embeds and interaction.message.embeds[0].title == "Review Setup":
+                view = ReviewSetupView(self.bot, self.guild, selected_slug=new_slug)
+                await interaction.response.edit_message(embed=view.build_embed(), view=view)
+                await interaction.followup.send(f"Renamed review type to **{label}** (`{new_slug}`).", ephemeral=True)
+            else:
+                await interaction.response.send_message(f"Renamed review type to **{label}** (`{new_slug}`).", ephemeral=True)
+            return
+
+        raw_names = re.split(r"[,\n]+", raw_text)
+        labels = [n.strip()[:40] for n in raw_names if n.strip()]
+        if not labels:
+            return await interaction.response.send_message("Provide at least one valid review name.", ephemeral=True)
+
+        created: list[str] = []
+        last_slug = None
+        for label in labels:
+            slug = _review_slug(label)
+            existing = channels.get(slug, {})
+            instructions = custom_instr or _default_review_instructions(slug, label)
+            channels[slug] = {
+                "label": label,
+                "channel_id": existing.get("channel_id"),
+                "instructions": instructions,
+            }
+            self.bot.add_view(ReviewMessageRateView(self.bot, slug, label))
+            created.append(f"**{label}** (`{slug}`)")
+            last_slug = slug
+
+        await save_review_channels(self.bot, self.guild.id, channels)
+        summary = ", ".join(created)
+
+        if interaction.message and interaction.message.embeds and interaction.message.embeds[0].title == "Review Setup":
+            view = ReviewSetupView(self.bot, self.guild, selected_slug=last_slug)
+            await interaction.response.edit_message(embed=view.build_embed(), view=view)
+            await interaction.followup.send(
+                f"Saved {len(created)} review type(s): {summary}.",
+                view=ReviewBatchFollowUpView(self.bot, self.guild),
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                f"Saved {len(created)} review type(s): {summary}. Use `/review-setup` to pick channels.",
+                view=ReviewBatchFollowUpView(self.bot, self.guild),
+                ephemeral=True,
+            )
+
+
+class ReviewTypeChooseSelect(discord.ui.Select):
+    def __init__(self, bot, guild, selected_slug: str | None = None):
+        self.bot = bot
+        self.guild = guild
+        channels = get_review_channels(bot, guild.id)
+        options = [
+            discord.SelectOption(
+                label=entry.get("label", slug.title())[:100],
+                value=slug[:100],
+                description=f"Selected ({slug})"[:100] if slug == selected_slug else f"Choose {entry.get('label', slug.title())} ({slug})"[:100],
+                default=(slug == selected_slug),
+            )
+            for slug, entry in list(channels.items())[:25]
+        ] or [discord.SelectOption(label="No review types", value="none", description="Create one first")]
+        super().__init__(
+            placeholder="Choose a review type...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=2,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        chosen = self.values[0]
+        if chosen == "none":
+            return await interaction.response.send_message("No review types to choose.", ephemeral=True)
+        view = ReviewSetupView(self.bot, self.guild, selected_slug=chosen)
+        await interaction.response.edit_message(embed=view.build_embed(), view=view)
+
+
+class ReviewChannelPick(discord.ui.ChannelSelect):
+    def __init__(self, bot, guild, slug: str, row: int, selected_slug: str | None = None):
+        self.bot = bot
+        self.guild = guild
+        self.slug = slug
+        self.selected_slug = selected_slug
+        channels = get_review_channels(bot, guild.id)
+        label = channels.get(slug, {}).get("label", slug.title())
+        super().__init__(
+            placeholder=f"Select channel for {label}...",
+            channel_types=[discord.ChannelType.text],
+            row=row,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        channels = get_review_channels(self.bot, self.guild.id)
+        if self.slug not in channels:
+            channels[self.slug] = {
+                "label": self.slug.title(),
+                "channel_id": None,
+                "instructions": _default_review_instructions(self.slug, self.slug.title()),
+            }
+        ch = self.values[0]
+        channels[self.slug]["channel_id"] = ch.id
+        await save_review_channels(self.bot, self.guild.id, channels)
+        view = ReviewSetupView(self.bot, self.guild, selected_slug=self.selected_slug)
+        await interaction.response.edit_message(embed=view.build_embed(), view=view)
+        await interaction.followup.send(f"{channels[self.slug]['label']} channel set to {ch.mention}.", ephemeral=True)
+
+
+class ReviewLogSelect(discord.ui.ChannelSelect):
+    def __init__(self, bot, guild, selected_slug: str | None = None):
+        self.bot = bot
+        self.guild = guild
+        self.selected_slug = selected_slug
+        super().__init__(placeholder="Select Review Log Channel...", channel_types=[discord.ChannelType.text], row=3)
+
+    async def callback(self, interaction: discord.Interaction):
+        ch = self.values[0]
+        await self.bot.config.set(self.guild.id, "review_log_channel_id", ch.id)
+        view = ReviewSetupView(self.bot, self.guild, selected_slug=self.selected_slug)
+        await interaction.response.edit_message(embed=view.build_embed(), view=view)
+        await interaction.followup.send(f"Review logs routed to {ch.mention}.", ephemeral=True)
+
+
+class ReviewSetupView(discord.ui.View):
+    def __init__(self, bot, guild, selected_slug: str | None = None):
+        super().__init__(timeout=300)
+        self.bot = bot
+        self.guild = guild
+        channels = get_review_channels(bot, guild.id)
+        if selected_slug and selected_slug not in channels:
+            selected_slug = None
+        if selected_slug is None and channels:
+            selected_slug = next(iter(channels.keys()))
+        self.selected_slug = selected_slug
+        self._build()
+
+    def _build(self):
+        for child in list(self.children):
+            self.remove_item(child)
+        channels = get_review_channels(self.bot, self.guild.id)
+        row = 0
+        for slug in list(channels.keys())[:2]:
+            self.add_item(ReviewChannelPick(self.bot, self.guild, slug, row, selected_slug=self.selected_slug))
+            row += 1
+        self.add_item(ReviewTypeChooseSelect(self.bot, self.guild, selected_slug=self.selected_slug))
+        self.add_item(ReviewLogSelect(self.bot, self.guild, selected_slug=self.selected_slug))
+
+        new_btn = discord.ui.Button(label="New Review Type", style=discord.ButtonStyle.success, row=4)
+        new_btn.callback = self._new_type_cb
+        self.add_item(new_btn)
+
+        rename_btn = discord.ui.Button(
+            label="Rename Selected",
+            style=discord.ButtonStyle.secondary,
+            disabled=not bool(self.selected_slug),
+            row=4,
+        )
+        rename_btn.callback = self._rename_selected_cb
+        self.add_item(rename_btn)
+
+        remove_btn = discord.ui.Button(
+            label="Remove Review Type",
+            style=discord.ButtonStyle.danger,
+            disabled=not bool(self.selected_slug),
+            row=4,
+        )
+        remove_btn.callback = self._remove_selected_cb
+        self.add_item(remove_btn)
+
+        post_btn = discord.ui.Button(
+            label="Posting Review",
+            style=discord.ButtonStyle.primary,
+            disabled=not bool(self.selected_slug),
+            row=4,
+        )
+        post_btn.callback = self._posting_review_cb
+        self.add_item(post_btn)
+
+    async def _new_type_cb(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(ReviewCreateModal(self.bot, self.guild))
+
+    async def _rename_selected_cb(self, interaction: discord.Interaction):
+        if not self.selected_slug:
+            return await interaction.response.send_message("Choose a review type first.", ephemeral=True)
+        await interaction.response.send_modal(ReviewCreateModal(self.bot, self.guild, target_slug=self.selected_slug))
+
+    async def _remove_selected_cb(self, interaction: discord.Interaction):
+        if not self.selected_slug:
+            return await interaction.response.send_message("Choose a review type first.", ephemeral=True)
+        channels = get_review_channels(self.bot, self.guild.id)
+        removed_entry = channels.pop(self.selected_slug, None)
+        if not removed_entry:
+            return await interaction.response.send_message("Review type not found.", ephemeral=True)
+        await save_review_channels(self.bot, self.guild.id, channels)
+        removed_label = removed_entry.get("label", self.selected_slug.title())
+        next_slug = next(iter(channels.keys()), None)
+        view = ReviewSetupView(self.bot, self.guild, selected_slug=next_slug)
+        await interaction.response.edit_message(embed=view.build_embed(), view=view)
+        await interaction.followup.send(f"Removed review type **{removed_label}**.", ephemeral=True)
+
+    async def _posting_review_cb(self, interaction: discord.Interaction):
+        if not self.selected_slug:
+            return await interaction.response.send_message("Choose a review type first.", ephemeral=True)
+        channels = get_review_channels(self.bot, self.guild.id)
+        entry = channels.get(self.selected_slug)
+        if not entry:
+            return await interaction.response.send_message("Review type not found.", ephemeral=True)
+
+        ch_id = entry.get("channel_id")
+        target = self.guild.get_channel(int(ch_id)) if ch_id else None
+        if not target:
+            return await interaction.response.send_message(
+                "Select a channel for this review type first in the setup menu.",
+                ephemeral=True,
+            )
+
+        label = entry.get("label", self.selected_slug.title())
+        content, embed = build_review_guide_content_and_embed(label, slug=self.selected_slug)
+
+        try:
+            sent_msg = await target.send(content=content, embed=embed)
+        except Exception:
+            return await interaction.response.send_message(
+                f"Failed to send the review format message in {target.mention}.",
+                ephemeral=True,
+            )
+
+        log_id = self.bot.config.get(self.guild.id, "review_log_channel_id")
+        log_ch = self.guild.get_channel(int(log_id)) if log_id else None
+        if log_ch:
+            log_embed = discord.Embed(
+                title="Review Guide Posted",
+                description=(
+                    f"Type: **{label}**\n"
+                    f"Posted By: {interaction.user.mention} (`{interaction.user.id}`)\n"
+                    f"Channel: {target.mention}\n"
+                    f"Message: [Jump to Message]({sent_msg.jump_url})"
+                ),
+                color=0x5865F2,
+                timestamp=discord.utils.utcnow(),
+            )
+            try:
+                await log_ch.send(embed=log_embed)
+            except Exception:
+                pass
+
+        await interaction.response.send_message(
+            f"Sent the **{label}** review format message to {target.mention}.",
+            ephemeral=True,
+        )
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not interaction.user.guild_permissions.manage_guild:
+            await interaction.response.send_message("Manage Server permission required.", ephemeral=True)
+            return False
+        return True
+
+    def build_embed(self) -> discord.Embed:
+        channels = get_review_channels(self.bot, self.guild.id)
+        lines = []
+        for slug, entry in channels.items():
+            ch = self.guild.get_channel(int(entry["channel_id"])) if entry.get("channel_id") else None
+            marker = " (selected)" if slug == self.selected_slug else ""
+            lines.append(f"**{entry.get('label', slug.title())}** (`{slug}`){marker} → {ch.mention if ch else 'Not set'}")
+        log_id = self.bot.config.get(self.guild.id, "review_log_channel_id")
+        log_ch = self.guild.get_channel(int(log_id)) if log_id else None
+        embed = discord.Embed(
+            title="Review Setup",
+            description="\n".join(lines) if lines else "No review types yet. Click **New Review Type**.",
+            color=0x2B2D31,
+        )
+        embed.add_field(name="Review Log Channel", value=log_ch.mention if log_ch else "Not set", inline=False)
+        return embed
+
+
+class ReviewCog(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+        self._channel_msg_counts: dict[int, int] = {}
+
+    def register_persistent_views(self):
+        for gid_str, gdata in self.bot.config.data.items():
+            if not isinstance(gdata, dict):
+                continue
+            channels = gdata.get("review_channels") or {}
+            if not isinstance(channels, dict):
+                continue
+            for slug, entry in channels.items():
+                label = entry.get("label", slug.title())
+                self.bot.add_view(ReviewMessageRateView(self.bot, slug, label))
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        if not message.guild or message.author.bot:
+            return
+        channels = get_review_channels(self.bot, message.guild.id)
+        matched = None
+        for slug, entry in channels.items():
+            if entry.get("channel_id") and int(entry["channel_id"]) == message.channel.id:
+                matched = (slug, entry)
+                break
+        if not matched:
+            return
+        slug, entry = matched
+        label = entry.get("label", slug.title())
+
+        instructions = entry.get("instructions") or _default_review_instructions(slug, label)
+        parsed = parse_review_message(message.content)
+
+        if not parsed:
+            try:
+                await message.delete()
+            except Exception as e:
+                print(f"[ReviewCog] Could not delete message in {message.channel.id}: {e}")
+            try:
+                await message.channel.send(content=f"{message.author.mention}\n{instructions}")
+            except Exception as e:
+                print(f"[ReviewCog] Could not send instructions in {message.channel.id}: {e}")
+        else:
+            name_val, rate_val, reason_val = parsed
+            # Discord does not allow bots to edit messages authored by members.
+            # Keep the original review untouched; record it in the configured log channel.
+            log_id = self.bot.config.get(message.guild.id, "review_log_channel_id")
+            log_ch = message.guild.get_channel(int(log_id)) if log_id else None
+            if log_ch:
+                log_embed = discord.Embed(
+                    title="Review Detected",
+                    description=(
+                        f"Type: **{label}**\n"
+                        f"Author: {message.author.mention} (`{message.author.id}`)\n"
+                        f"Channel: {message.channel.mention}\n"
+                        f"Name: **{name_val}**\n"
+                        f"Rate: **{rate_val}**\n"
+                        f"Reason: {reason_val}\n"
+                        f"Message: [Jump to Review]({message.jump_url})"
+                    ),
+                    color=0x5865F2,
+                    timestamp=discord.utils.utcnow(),
+                )
+                try:
+                    await log_ch.send(embed=log_embed)
+                except Exception as e:
+                    print(f"[ReviewCog] Could not send log embed: {e}")
+
+        next_count = self._channel_msg_counts.get(message.channel.id, 0) + 1
+        if next_count >= 2:
+            self._channel_msg_counts[message.channel.id] = 0
+            guide_content, guide_embed = build_review_guide_content_and_embed(label, slug=slug)
+            try:
+                await message.channel.send(content=guide_content, embed=guide_embed)
+            except Exception as e:
+                print(f"[ReviewCog] Could not resend guide: {e}")
+        else:
+            self._channel_msg_counts[message.channel.id] = next_count
+
+    @commands.hybrid_command(name="review-setup", aliases=["review_setup"], description="Configure review types, channels, and log channel")
+    @commands.guild_only()
+    @commands.has_permissions(manage_guild=True)
+    @app_commands.default_permissions(manage_guild=True)
+    async def review_setup(self, ctx: commands.Context):
+        if not get_review_channels(self.bot, ctx.guild.id):
+            await save_review_channels(self.bot, ctx.guild.id, {
+                "staff": {
+                    "label": "Staff",
+                    "channel_id": None,
+                    "instructions": _default_review_instructions("staff", "Staff"),
+                },
+                "community": {
+                    "label": "Community",
+                    "channel_id": None,
+                    "instructions": _default_review_instructions("community", "Community"),
+                },
+            })
+        view = ReviewSetupView(self.bot, ctx.guild)
+        await ctx.send(embed=view.build_embed(), view=view)
+
+    @commands.hybrid_command(name="review-create", aliases=["review_create"], description="Create one or more custom review types")
+    @commands.guild_only()
+    @commands.has_permissions(manage_guild=True)
+    @app_commands.default_permissions(manage_guild=True)
+    async def review_create(self, ctx: commands.Context, names: str | None = None):
+        if names:
+            raw_names = re.split(r"[,\n]+", names)
+            labels = [n.strip()[:40] for n in raw_names if n.strip()]
+            if not labels:
+                return await _reply(ctx, "Provide at least one valid review name.", ephemeral=True)
+            channels = get_review_channels(self.bot, ctx.guild.id)
+            created = []
+            for label in labels:
+                slug = _review_slug(label)
+                existing = channels.get(slug, {})
+                channels[slug] = {
+                    "label": label,
+                    "channel_id": existing.get("channel_id"),
+                    "instructions": existing.get("instructions") or _default_review_instructions(slug, label),
+                }
+                self.bot.add_view(ReviewMessageRateView(self.bot, slug, label))
+                created.append(f"**{label}** (`{slug}`)")
+            await save_review_channels(self.bot, ctx.guild.id, channels)
+            view = ReviewBatchFollowUpView(self.bot, ctx.guild) if ctx.interaction is not None else None
+            return await _reply(
+                ctx,
+                f"Saved {len(created)} review type(s): {', '.join(created)}. Use `/review-setup` to pick channels.",
+                view=view,
+                ephemeral=True,
+            )
+
+        if ctx.interaction is not None:
+            await ctx.interaction.response.send_modal(ReviewCreateModal(self.bot, ctx.guild))
+        else:
+            await _reply(ctx, "Pass names like `!review-create Staff, Builder, Support` or use `/review-create`.", ephemeral=True)
+
+    @commands.hybrid_command(name="review-log", aliases=["review_log"], description="Set or view the Review Log channel")
+    @commands.guild_only()
+    @commands.has_permissions(manage_guild=True)
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.describe(channel="Optional channel for review logs")
+    async def review_log(self, ctx: commands.Context, channel: discord.TextChannel | None = None):
+        if channel:
+            await self.bot.config.set(ctx.guild.id, "review_log_channel_id", channel.id)
+            return await _reply(ctx, f"Review logs routed to {channel.mention}.", ephemeral=True)
+        log_id = self.bot.config.get(ctx.guild.id, "review_log_channel_id")
+        log_ch = ctx.guild.get_channel(int(log_id)) if log_id else None
+        await ctx.send(embed=discord.Embed(title="Review Log Channel", description=f"Current: {log_ch.mention if log_ch else 'Not set'}", color=0x2B2D31))
+
+
+async def setup(bot: commands.Bot):
+    cog = ReviewCog(bot)
+    await bot.add_cog(cog)
+    cog.register_persistent_views()
 
 async def log_owner_event(bot: commands.Bot, guild: discord.Guild, title: str, color: int, fields: list[tuple[str, str]]):
     log_id = bot.config.get(guild.id, "owner_log_channel_id")
@@ -3460,7 +4409,9 @@ class ZedBot(commands.Bot):
         await self.add_cog(GiveawayCog(self))
         await self.add_cog(TicketCog(self))
         await self.add_cog(ApplyDMCog(self))
+        await self.add_cog(ReviewCog(self))
         await self.add_cog(OwnerCog(self))
+        
 
         self.add_view(TicketControlView(self))
         self.add_view(OwnerApplyPanelView(self))
@@ -3479,6 +4430,10 @@ class ZedBot(commands.Bot):
         apply_cog = self.get_cog("ApplyDMCog")
         if apply_cog:
             apply_cog.register_persistent_views()
+
+        review_cog = self.get_cog("ReviewCog")
+        if review_cog:
+            review_cog.register_persistent_views()
 
         await self.tree.sync()
 
@@ -3516,4 +4471,6 @@ async def on_command_error(ctx, err):
 
 
 if __name__ == "__main__":
+    if not TOKEN:
+        raise RuntimeError("ZED_TOKEN is missing. Add it to your .env file.")
     bot.run(TOKEN)
